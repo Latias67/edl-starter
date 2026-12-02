@@ -1,8 +1,10 @@
 # 🚀 TP 3 : Base de Données et Déploiement en Production
 
-## 🎯 Objectifs de l'Atelier
+**Point de départ :** votre dépôt du TP 2 (votre fork), avec vos tests et votre CI. On continue dans le même dépôt : à la fin du TP, c'est **votre** application qui sera en ligne.
 
-À la fin de cet atelier, vous aurez :
+## 🎯 Objectifs du TP
+
+À la fin de ce TP, vous aurez :
 
 1. ✅ Migré le backend vers **PostgreSQL** avec SQLAlchemy ORM
 2. ✅ Créé une base PostgreSQL gratuite sur **Supabase**
@@ -87,7 +89,8 @@ else:
         DATABASE_URL,
         pool_size=5,
         max_overflow=10,
-        pool_pre_ping=True
+        pool_pre_ping=True,
+        connect_args={"connect_timeout": 10}  # abandonne après 10 s si la base ne répond pas
     )
 
 # Factory de sessions
@@ -117,6 +120,7 @@ def init_db():
 - **`DATABASE_URL`** : URL de connexion (SQLite en local, PostgreSQL en production)
 - **Pool de connexions** : Réutilise les connexions pour améliorer les performances
 - **`pool_pre_ping`** : Vérifie que la connexion est vivante avant de l'utiliser
+- **`connect_timeout`** : Si la base ne répond pas, le serveur s'arrête après 10 secondes avec une erreur claire, au lieu de rester bloqué sans rien dire
 
 ---
 
@@ -236,7 +240,7 @@ def get_next_id() -> int:
 def clear_tasks():
     ...
 
-# ⚠️ À MODIFIER : Le health check (sera réécrit à l'étape 6)
+# ⚠️ À MODIFIER : Le health check (sera réécrit à l'étape 5)
 @app.get("/health")
 async def health_check():
     return {"status": "healthy", "tasks_count": len(tasks_db)}
@@ -246,7 +250,9 @@ async def health_check():
 
 **Étape 3 : Créer les tables au démarrage**
 
-La fonction `lifespan` (juste avant `app = FastAPI(...)`) s'exécute une fois au démarrage du serveur (avant `yield`) et une fois à l'arrêt (après `yield`). Modifiez-la pour créer les tables au démarrage :
+La fonction `lifespan` (juste avant `app = FastAPI(...)`) s'exécute une fois au démarrage du serveur (avant `yield`) et une fois à l'arrêt (après `yield`). Modifiez-la pour créer les tables au démarrage.
+
+⚠️ **Ne créez pas une deuxième fonction `lifespan`** : modifiez celle qui existe déjà. Seules les deux lignes marquées `←` changent. Sinon, le serveur continue d'utiliser l'ancienne, et les tables ne sont jamais créées.
 
 ```python
 @asynccontextmanager
@@ -351,7 +357,7 @@ async def health_check(db: Session = Depends(get_db)):
 
 > ⚠️ **Attention** : `db: Session = Depends(get_db)` doit être dans les **paramètres** de la fonction, pas dans le corps !
 
-**Exemple complet avec GET /tasks :**
+**Exemple complet avec GET /tasks :** ce code **remplace la fonction `get_tasks()` existante** (celle qui lit `tasks_db`). Ne touchez pas à `get_task()`, au singulier (lire **une** tâche par son id) : vous l'adapterez ensuite, avec le tableau plus bas.
 
 ```python
 @app.get("/tasks", response_model=List[Task])
@@ -444,8 +450,10 @@ Les tests utilisent actuellement `clear_tasks()` qui n'existe plus. Nous devons 
 Remplacez le contenu de `backend/tests/conftest.py` par :
 
 ```python
-import pytest
+import logging
 import tempfile
+
+import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
@@ -454,6 +462,9 @@ from sqlalchemy.pool import StaticPool
 from src.app import app
 from src.database import Base, get_db
 from src.models import TaskModel
+
+# N'affiche pas chaque requête HTTP du client de test sous les tests en échec
+logging.getLogger("httpx2").setLevel(logging.WARNING)
 
 TEST_DB_FILE = tempfile.mktemp(suffix=".db")
 TEST_DATABASE_URL = f"sqlite:///{TEST_DB_FILE}"
@@ -498,6 +509,11 @@ def client(setup_test_database):
     with TestClient(app) as c:
         yield c
     app.dependency_overrides.clear()
+
+
+def pytest_configure(config):
+    """Enregistre le marker e2e du TP 2 (exercice 6)."""
+    config.addinivalue_line("markers", "e2e: mark test as end-to-end test (slow)")
 ```
 
 > 💡 **`dependency_overrides`** permet de remplacer `get_db` par une version qui utilise la base de test au lieu de la vraie base.
@@ -522,13 +538,18 @@ Créer une base PostgreSQL gratuite sur Supabase, puis vérifier **en local** qu
 ### Étape 1 : Créer un compte et un projet
 
 1. Allez sur <https://supabase.com> → **"Start your project"** → inscrivez-vous avec **GitHub**
-2. Cliquez **"New project"** et configurez :
-   - **Name** : `taskflow`
-   - **Database Password** : un mot de passe composé **uniquement de lettres et de chiffres** (⚠️ **notez-le !**)
-   - **Region** : `West EU (Ireland)`
-3. Cliquez **"Create new project"** et attendez 1-2 minutes
+2. Nouveau compte : Supabase demande d'abord de créer une **organisation**. Gardez le nom proposé et le plan **Free**, puis **"Create organization"**.
+3. Dans le formulaire **"Create a new project"**, configurez :
+    - **GitHub (optional)** : ne connectez rien
+    - **Project name** : `taskflow`
+    - **Database password** : un mot de passe composé **uniquement de lettres et de chiffres** (⚠️ **notez-le !**). N'utilisez pas « Generate a password » : il peut produire des caractères spéciaux
+    - **Region** : Supabase propose `Europe`. Cliquez **"Need a specific region?"** et choisissez `West EU (Ireland)`
+    - **Data access** : décochez **"Enable Data API"** (voir l'encadré ci-dessous). Les deux options en dessous concernent cette API : elles n'ont alors plus d'effet
+4. Cliquez **"Create new project"** et attendez 1-2 minutes
 
 > ⚠️ **Pourquoi seulement des lettres et des chiffres ?** Le mot de passe va être placé dans une URL. Les caractères comme `@ # / : ? %` ont un sens spécial dans une URL et cassent la connexion.
+
+> 🔒 **Pourquoi décocher "Enable Data API" ?** Cette option ouvre vos tables à une API web publique de Supabase, sans contrôle d'accès : n'importe qui ayant la clé publique du projet pourrait lire et modifier vos tâches. Notre backend se connecte directement à PostgreSQL, il n'en a pas besoin. Si vous l'avez laissée cochée, le Table Editor marque la table `tasks` comme **UNRESTRICTED**.
 
 ![Supabase Home](img/supabase.png)
 
@@ -536,17 +557,17 @@ Créer une base PostgreSQL gratuite sur Supabase, puis vérifier **en local** qu
 
 1. Cliquez sur le bouton **"Connect"** en haut de la page
 
-   ![Supabase Connect](img/connect.png)
+    ![Supabase Connect](img/connect.png)
 
-2. Dans l'onglet **Connection String** :
-   - **Type** : `URI`
-   - **Method** : `Session pooler` (⚠️ pas "Direct connection")
-3. Copiez l'URL et remplacez `[YOUR-PASSWORD]` par votre mot de passe (sans les crochets)
+2. Choisissez la carte **Direct** (« Connection string »), puis :
+    - **Connection Method** : cochez `Session pooler` (⚠️ pas "Direct connection", cochée par défaut)
+    - **Type** : `URI`
+3. Copiez l'URL et remplacez `[YOUR-DATABASE-PASSWORD]` par votre mot de passe (sans les crochets)
 
-L'URL ressemble à :
+L'URL ressemble à (le début de l'hôte, `aws-0` ou `aws-1`, dépend du projet) :
 
 ```text
-postgresql://postgres.abcdefghijkl:MonMotDePasse123@aws-0-eu-west-1.pooler.supabase.com:5432/postgres
+postgresql://postgres.abcdefghijkl:MonMotDePasse123@aws-1-eu-west-1.pooler.supabase.com:5432/postgres
 ```
 
 > 💡 **Pourquoi "Session pooler" ?** Render ne parle qu'en IPv4, alors que la connexion directe de Supabase demande l'IPv6. Le pooler fait le pont.
@@ -570,6 +591,8 @@ $env:DATABASE_URL="postgresql://postgres.xxx:MotDePasse@aws-0-eu-west-1.pooler.s
 uv run uvicorn src.app:app --reload
 ```
 
+> ⚠️ **Sur le Wi-Fi de l'université**, PostgreSQL (port 5432) est bloqué : le serveur s'arrête au démarrage avec `connection timeout expired`. Passez sur un **partage de connexion** (téléphone), puis **relancez le serveur** (Ctrl+C, puis la commande ci-dessus).
+
 Ouvrez <http://localhost:8000/health>. Vous devez voir :
 
 ```json
@@ -577,6 +600,8 @@ Ouvrez <http://localhost:8000/health>. Vous devez voir :
 ```
 
 Créez une tâche via <http://localhost:8000/docs>, puis ouvrez **Table Editor** dans Supabase : la table `tasks` contient votre tâche. 🎉
+
+> 💡 Dans le Table Editor, le statut et la priorité apparaissent en majuscules (`TODO`, `MEDIUM`) : SQLAlchemy enregistre le **nom** de l'énumération. L'API, elle, renvoie toujours `todo` et `medium`.
 
 ❌ **Ça ne marche pas ?** Voir le tableau [Problèmes fréquents](#problemes-frequents) en fin de TP. Ne passez pas à la suite avant d'avoir `"database": "connected"`.
 
@@ -612,39 +637,45 @@ Recopiez ce tableau dans un fichier texte et complétez-le au fur et à mesure :
 1. Vos tests passent en local (`uv run pytest`) et votre CI du TP 2 est verte sur `main`
 2. Poussez votre travail (y compris `pyproject.toml` et `uv.lock`, modifiés par `uv add`) :
 
-   ```bash
-   git add .
-   git commit -m "feat: migrate to PostgreSQL with SQLAlchemy"
-   git push origin main
-   ```
+    ```bash
+    git add .
+    git commit -m "feat: migrate to PostgreSQL with SQLAlchemy"
+    git push origin main
+    ```
 
-3. Créez un compte sur <https://render.com> avec **GitHub** et autorisez l'accès à votre repository
+3. Créez un compte sur <https://render.com> avec **GitHub**
+4. Donnez à Render l'accès à votre repository : si votre repository n'apparaît pas dans la liste à l'étape 1, installez l'application Render sur GitHub. Ouvrez <https://github.com/apps/render/installations/new>, choisissez **votre compte**, puis **"Only select repositories"** → votre repository du TP → **"Install"**
 
 ### Étape 1 : Déployer le Backend
 
 1. Sur le Dashboard Render : **"New +"** → **"Web Service"** → choisissez votre repository
 2. Configurez :
 
-   | Paramètre | Valeur |
-   |-----------|--------|
-   | **Name** | `taskflow-backend` |
-   | **Region** | `Frankfurt (EU Central)` |
-   | **Branch** | `main` |
-   | **Root Directory** | `backend` |
-   | **Runtime** | `Python 3` |
-   | **Build Command** | `pip install uv && uv sync` |
-   | **Start Command** | `uv run uvicorn src.app:app --host 0.0.0.0 --port $PORT` |
-   | **Instance Type** | `Free` |
+    | Paramètre | Valeur |
+    |-----------|--------|
+    | **Name** | `taskflow-backend` |
+    | **Project** (Optional) | Laissez tel quel |
+    | **Language** | `Python 3` |
+    | **Branch** | `main` |
+    | **Region** | `Frankfurt (EU Central)` (Render propose `Virginia` par défaut) |
+    | **Root Directory** | `backend` |
+    | **Build Command** | `pip install uv && uv sync` |
+    | **Start Command** | `uv run uvicorn src.app:app --host 0.0.0.0 --port $PORT` |
+    | **Instance Type** (section **Compute**) | `Free` (0 $/month) |
 
-   > 💡 Laissez `$PORT` tel quel : Render le remplace lui-même.
+    > 💡 Laissez `$PORT` tel quel : Render le remplace lui-même.
+
+    > ⚠️ Render pré-remplit la **Build Command** avec `pip install -r requirements.txt` : remplacez-la. Dans **Compute**, vérifiez que **Free** ($0 / month) est sélectionné, et non une offre payante.
 
 3. Dans **Environment Variables**, ajoutez **une seule** variable pour l'instant :
 
-   | Name | Value |
-   |------|-------|
-   | `DATABASE_URL` | Votre URL Supabase (exercice 6) |
+    | Name | Value |
+    |------|-------|
+    | `DATABASE_URL` | Votre URL Supabase (exercice 6) |
 
-4. Cliquez **"Create Web Service"** et suivez les logs. Attendez le statut **Live** (3-5 min).
+4. Vérifiez une dernière fois que l'offre affichée en bas de page est **$0 / month**, puis cliquez **"Deploy web service"** et suivez les logs. Attendez le statut **Live** (3-5 min).
+
+    > 💡 Dans les logs du build, `warning: VIRTUAL_ENV=... will be ignored` et `[notice] A new release of pip is available` sont normaux. Au démarrage, vous devez voir `✅ Database initialized`.
 5. Copiez l'**URL du backend** affichée en haut de la page (ex : `https://taskflow-backend-x7k2.onrender.com`) dans votre tableau.
 6. Vérifiez : ouvrez `<URL du backend>/health` dans le navigateur → `"database": "connected"`.
 
@@ -653,21 +684,21 @@ Recopiez ce tableau dans un fichier texte et complétez-le au fur et à mesure :
 1. **"New +"** → **"Static Site"** → même repository
 2. Configurez :
 
-   | Paramètre | Valeur |
-   |-----------|--------|
-   | **Name** | `taskflow-frontend` |
-   | **Branch** | `main` |
-   | **Root Directory** | `frontend` |
-   | **Build Command** | `npm ci && npm run build` |
-   | **Publish Directory** | `dist` |
+    | Paramètre | Valeur |
+    |-----------|--------|
+    | **Name** | `taskflow-frontend` |
+    | **Branch** | `main` |
+    | **Root Directory** | `frontend` |
+    | **Build Command** | `npm ci && npm run build` |
+    | **Publish Directory** | `dist` |
 
 3. Dans **Environment Variables**, ajoutez :
 
-   | Name | Value |
-   |------|-------|
-   | `VITE_API_URL` | **Votre** URL du backend (étape 1) |
+    | Name | Value |
+    |------|-------|
+    | `VITE_API_URL` | **Votre** URL du backend (étape 1) |
 
-4. Cliquez **"Create Static Site"**, attendez **Live**, puis copiez l'**URL du frontend** dans votre tableau.
+4. Cliquez **"Deploy Static Site"**, attendez **Live**, puis copiez l'**URL du frontend** dans votre tableau.
 
 > ⚠️ **`VITE_API_URL` est lue au moment du build**, puis écrite "en dur" dans les fichiers JavaScript. Si vous la modifiez après coup, il faut **reconstruire** le frontend : **Manual Deploy** → **Deploy latest commit**.
 
@@ -675,13 +706,13 @@ Recopiez ce tableau dans un fichier texte et complétez-le au fur et à mesure :
 
 Par sécurité, le navigateur refuse qu'une page d'un site (le frontend) appelle un autre site (le backend), sauf si le backend l'autorise. C'est le rôle de `CORS_ORIGINS`.
 
-1. Dashboard → **taskflow-backend** → **Environment** → ajoutez :
+1. Dashboard → **taskflow-backend** → **Environment** → **"Edit"** → **"Add variable"** :
 
-   | Name | Value |
-   |------|-------|
-   | `CORS_ORIGINS` | **Votre** URL du frontend (étape 2) |
+    | Name | Value |
+    |------|-------|
+    | `CORS_ORIGINS` | **Votre** URL du frontend (étape 2) |
 
-2. **"Save Changes"** → le backend redémarre automatiquement.
+2. **"Save, rebuild, and deploy"** → le backend est redéployé avec la nouvelle variable (1-2 min).
 
 ### Étape 4 : Ouvrir l'Application
 
@@ -701,21 +732,21 @@ Vérifier que tout fonctionne en production et que les données sont bien persis
 
 1. **Testez l'API** (remplacez `<URL_BACKEND>` par votre URL du backend) :
 
-   ```bash
-   curl <URL_BACKEND>/health
-   ```
+    ```bash
+    curl <URL_BACKEND>/health
+    ```
 
-   Résultat attendu :
+    Résultat attendu :
 
-   ```json
-   {"status": "healthy", "database": "connected", "tasks_count": 0}
-   ```
+    ```json
+    {"status": "healthy", "database": "connected", "tasks_count": 0}
+    ```
 
 2. **Testez le frontend** : créez, modifiez et supprimez quelques tâches.
 3. **Vérifiez la persistance** :
-   - Dans Supabase → **Table Editor** → `tasks` : vos tâches sont là
-   - Sur Render → **taskflow-backend** → **Manual Deploy** → **Restart service**
-   - Rechargez le frontend : vos tâches sont **toujours là** (contrairement au TP 1-2 où elles disparaissaient au redémarrage)
+    - Dans Supabase → **Table Editor** → `tasks` : vos tâches sont là
+    - Sur Render → **taskflow-backend** → **Manual Deploy** → **Restart service**
+    - Rechargez le frontend : vos tâches sont **toujours là** (contrairement au TP 1-2 où elles disparaissaient au redémarrage)
 
 ---
 
@@ -727,24 +758,24 @@ Faire en sorte que chaque push sur `main` soit **testé par GitHub Actions (TP 2
 
 ### Instructions
 
-1. Sur Render → **taskflow-backend** → **Settings** → **Auto-Deploy** : choisissez **"After CI Checks Pass"**. Faites de même pour **taskflow-frontend**.
+1. Sur Render → **taskflow-backend** → **Settings** → section **Deploy** → **Auto-Deploy** → **"Edit"** : choisissez **"After CI Checks Pass"**, puis **"Save changes"**. Faites de même pour **taskflow-frontend**.
 2. Modifiez le message de bienvenue dans `backend/src/app.py` :
 
-   ```python
-   "message": "Welcome to TaskFlow API - déployé automatiquement !",
-   ```
+    ```python
+    "message": "Welcome to TaskFlow API - déployé automatiquement !",
+    ```
 
 3. Adaptez le test `test_root_endpoint` si nécessaire, vérifiez en local (`uv run pytest`), puis poussez :
 
-   ```bash
-   git add .
-   git commit -m "feat: update welcome message"
-   git push origin main
-   ```
+    ```bash
+    git add .
+    git commit -m "feat: update welcome message"
+    git push origin main
+    ```
 
 4. Observez :
-   - GitHub → **Actions** : vos workflows tournent
-   - Render → **Events** : le déploiement démarre **après** que les checks soient verts
+    - GitHub → **Actions** : vos workflows tournent
+    - Render → **Events** : le déploiement démarre **après** que les checks soient verts
 5. Vérifiez avec `curl <URL_BACKEND>/` : le nouveau message apparaît.
 
 > 💡 **Testez le cas contraire :** poussez un test qui échoue. La CI devient rouge et Render **ne déploie pas**. La production reste protégée.
@@ -803,8 +834,9 @@ Pour l'utiliser : placez-le à la racine du repository sous le nom `render.yaml`
 
 | Symptôme | Cause probable | Solution |
 |----------|----------------|----------|
-| `password authentication failed` (logs backend ou en local) | Mauvais mot de passe dans `DATABASE_URL`, ou crochets `[ ]` laissés autour | Recopiez l'URL depuis Supabase et remplacez `[YOUR-PASSWORD]` par le mot de passe seul |
+| `password authentication failed` (logs backend ou en local) | Mauvais mot de passe dans `DATABASE_URL`, ou crochets `[ ]` laissés autour | Recopiez l'URL depuis Supabase et remplacez `[YOUR-DATABASE-PASSWORD]` par le mot de passe seul |
 | `Network is unreachable` ou timeout vers `db.xxx.supabase.co` | URL "Direct connection" (IPv6) | Reprenez l'URL en mode **Session pooler** (host `pooler.supabase.com`) |
+| `connection timeout expired` vers `pooler.supabase.com` (en local) | Le réseau bloque le port 5432 (Wi-Fi de l'université) | Partage de connexion, puis relancez le serveur. Sur Render, ce blocage n'existe pas |
 | Le mot de passe contient `@`, `#`, `/`… | Caractères spéciaux dans l'URL | Supabase → **Project Settings** → **Database** → **Reset database password** avec lettres et chiffres uniquement |
 | `ModuleNotFoundError: No module named 'psycopg'` (en local ou sur Render) | `psycopg2-binary` installé à la place de `psycopg` | `uv remove psycopg2-binary`, puis `uv add "psycopg[binary]"`, commit, push |
 | `ModuleNotFoundError: No module named 'sqlalchemy'` sur Render | `pyproject.toml` / `uv.lock` pas poussés après `uv add` | `git add backend/pyproject.toml backend/uv.lock`, commit, push |
